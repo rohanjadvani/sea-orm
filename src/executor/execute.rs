@@ -28,6 +28,9 @@ pub(crate) enum ExecResultHolder {
     /// Holds the result of executing an operation on the Proxy database
     #[cfg(feature = "proxy")]
     Proxy(crate::ProxyExecResult),
+    /// Rows affected count for a tokio-postgres execution (PostgreSQL uses RETURNING for last insert id)
+    #[cfg(feature = "tokio-postgres")]
+    TokioPostgres(u64),
 }
 
 // ExecResult //
@@ -68,6 +71,10 @@ impl ExecResult {
             ExecResultHolder::Mock(result) => result.last_insert_id,
             #[cfg(feature = "proxy")]
             ExecResultHolder::Proxy(result) => result.last_insert_id,
+            #[cfg(feature = "tokio-postgres")]
+            ExecResultHolder::TokioPostgres(_) => {
+                panic!("PostgreSQL does not support last_insert_id; use RETURNING instead")
+            }
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         }
@@ -88,6 +95,8 @@ impl ExecResult {
             ExecResultHolder::Mock(result) => result.rows_affected,
             #[cfg(feature = "proxy")]
             ExecResultHolder::Proxy(result) => result.rows_affected,
+            #[cfg(feature = "tokio-postgres")]
+            ExecResultHolder::TokioPostgres(n) => *n,
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         }

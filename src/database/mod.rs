@@ -160,6 +160,19 @@ impl Database {
         )))
     }
 
+    /// Method to create a [DatabaseConnection] backed by a native tokio-postgres client.
+    ///
+    /// The `factory` closure is called once per query or transaction to obtain an owned
+    /// [`tokio_postgres::Client`]. This is the integration point for custom transports
+    /// such as AWS Nitro Enclave vsock connections.
+    #[cfg(feature = "tokio-postgres")]
+    #[instrument(level = "trace", skip(factory))]
+    pub fn connect_with_tokio_postgres(
+        factory: crate::driver::tokio_postgres::ClientFactory,
+    ) -> DatabaseConnection {
+        crate::driver::tokio_postgres::TokioPostgresPoolConnection::new(factory).into()
+    }
+
     /// Method to create a [DatabaseConnection] on a proxy database
     #[cfg(feature = "proxy")]
     #[instrument(level = "trace", skip(proxy_func_arc))]

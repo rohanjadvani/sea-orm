@@ -13,6 +13,12 @@ use crate::{
 };
 #[cfg(feature = "sqlx-dep")]
 use crate::{sqlx_error_to_exec_err, sqlx_error_to_query_err};
+#[cfg(feature = "tokio-postgres")]
+use crate::driver::tokio_postgres::{
+    as_param_refs, pg_err_to_exec_err, pg_err_to_query_err, sea_values_to_pg_params,
+};
+#[cfg(feature = "tokio-postgres")]
+use crate::executor::{ExecResultHolder, QueryResultRow};
 
 /// Defines a database transaction, whether it is an open transaction and the type of
 /// backend to use.
@@ -119,6 +125,21 @@ impl DatabaseTransaction {
                         c.begin().await;
                         Ok(())
                     }
+                    #[cfg(feature = "tokio-postgres")]
+                    InnerConnection::TokioPostgres(c) => {
+                        // Build the BEGIN statement with optional isolation level and access mode
+                        let mut sql = String::from("BEGIN");
+                        if let Some(level) = &isolation_level {
+                            sql.push_str(&format!(" ISOLATION LEVEL {}", level));
+                        }
+                        if let Some(mode) = &access_mode {
+                            sql.push_str(&format!(" {}", mode));
+                        }
+                        c.execute(sql.as_str(), &[])
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| conn_err(e.to_string()))
+                    }
                     #[allow(unreachable_patterns)]
                     _ => Err(conn_err("Disconnected")),
                 }
@@ -198,6 +219,12 @@ impl DatabaseTransaction {
                         c.commit().await;
                         Ok(())
                     }
+                    #[cfg(feature = "tokio-postgres")]
+                    InnerConnection::TokioPostgres(c) => c
+                        .execute("COMMIT", &[])
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| conn_err(e.to_string())),
                     #[allow(unreachable_patterns)]
                     _ => Err(conn_err("Disconnected")),
                 }
@@ -255,6 +282,12 @@ impl DatabaseTransaction {
                         c.rollback().await;
                         Ok(())
                     }
+                    #[cfg(feature = "tokio-postgres")]
+                    InnerConnection::TokioPostgres(c) => c
+                        .execute("ROLLBACK", &[])
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| conn_err(e.to_string())),
                     #[allow(unreachable_patterns)]
                     _ => Err(conn_err("Disconnected")),
                 }
@@ -295,6 +328,11 @@ impl DatabaseTransaction {
                     #[cfg(feature = "proxy")]
                     InnerConnection::Proxy(c) => {
                         c.start_rollback();
+                    }
+                    #[cfg(feature = "tokio-postgres")]
+                    InnerConnection::TokioPostgres(_) => {
+                        // The tokio-postgres Client will be dropped, which closes the connection
+                        // and causes PostgreSQL to abort any in-progress transaction automatically.
                     }
                     #[allow(unreachable_patterns)]
                     _ => return Err(conn_err("Disconnected")),
@@ -382,6 +420,17 @@ impl ConnectionTrait for DatabaseTransaction {
                     InnerConnection::Mock(conn) => conn.execute(stmt),
                     #[cfg(feature = "proxy")]
                     InnerConnection::Proxy(conn) => conn.execute(stmt).await,
+                    #[cfg(feature = "tokio-postgres")]
+                    InnerConnection::TokioPostgres(conn) => {
+                        let params = sea_values_to_pg_params(stmt.values.unwrap_or_else(|| sea_query::Values(vec![])));
+                        let param_refs = as_param_refs(&params);
+                        conn.execute(stmt.sql.as_str(), &param_refs)
+                            .await
+                            .map(|n| ExecResult {
+                                result: ExecResultHolder::TokioPostgres(n),
+                            })
+                            .map_err(pg_err_to_exec_err)
+                    }
                     #[allow(unreachable_patterns)]
                     _ => Err(conn_err("Disconnected")),
                 }
@@ -444,6 +493,14 @@ impl ConnectionTrait for DatabaseTransaction {
                         let stmt = Statement::from_string(db_backend, sql);
                         conn.execute(stmt).await
                     }
+                    #[cfg(feature = "tokio-postgres")]
+                    InnerConnection::TokioPostgres(conn) => conn
+                        .execute(sql, &[])
+                        .await
+                        .map(|n| ExecResult {
+                            result: ExecResultHolder::TokioPostgres(n),
+                        })
+                        .map_err(pg_err_to_exec_err),
                     #[allow(unreachable_patterns)]
                     _ => Err(conn_err("Disconnected")),
                 }
@@ -504,6 +561,19 @@ impl ConnectionTrait for DatabaseTransaction {
                     InnerConnection::Mock(conn) => conn.query_one(stmt),
                     #[cfg(feature = "proxy")]
                     InnerConnection::Proxy(conn) => conn.query_one(stmt).await,
+                    #[cfg(feature = "tokio-postgres")]
+                    InnerConnection::TokioPostgres(conn) => {
+                        let params = sea_values_to_pg_params(stmt.values.unwrap_or_else(|| sea_query::Values(vec![])));
+                        let param_refs = as_param_refs(&params);
+                        conn.query_opt(stmt.sql.as_str(), &param_refs)
+                            .await
+                            .map(|opt| {
+                                opt.map(|row| QueryResult {
+                                    row: QueryResultRow::TokioPostgres(row),
+                                })
+                            })
+                            .map_err(pg_err_to_query_err)
+                    }
                     #[allow(unreachable_patterns)]
                     _ => Err(conn_err("Disconnected")),
                 }
@@ -570,6 +640,21 @@ impl ConnectionTrait for DatabaseTransaction {
                     InnerConnection::Mock(conn) => conn.query_all(stmt),
                     #[cfg(feature = "proxy")]
                     InnerConnection::Proxy(conn) => conn.query_all(stmt).await,
+                    #[cfg(feature = "tokio-postgres")]
+                    InnerConnection::TokioPostgres(conn) => {
+                        let params = sea_values_to_pg_params(stmt.values.unwrap_or_else(|| sea_query::Values(vec![])));
+                        let param_refs = as_param_refs(&params);
+                        conn.query(stmt.sql.as_str(), &param_refs)
+                            .await
+                            .map(|rows| {
+                                rows.into_iter()
+                                    .map(|row| QueryResult {
+                                        row: QueryResultRow::TokioPostgres(row),
+                                    })
+                                    .collect()
+                            })
+                            .map_err(pg_err_to_query_err)
+                    }
                     #[allow(unreachable_patterns)]
                     _ => Err(conn_err("Disconnected")),
                 }

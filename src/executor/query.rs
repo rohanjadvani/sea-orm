@@ -33,6 +33,8 @@ pub(crate) enum QueryResultRow {
     Mock(crate::MockRow),
     #[cfg(feature = "proxy")]
     Proxy(crate::ProxyRow),
+    #[cfg(feature = "tokio-postgres")]
+    TokioPostgres(tokio_postgres::Row),
 }
 
 /// An interface to get a value from the query result
@@ -173,6 +175,10 @@ impl QueryResult {
                 .into_column_value_tuples()
                 .map(|(c, _)| c.to_string())
                 .collect(),
+            #[cfg(feature = "tokio-postgres")]
+            QueryResultRow::TokioPostgres(row) => {
+                row.columns().iter().map(|c| c.name().to_string()).collect()
+            }
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         }
@@ -245,6 +251,8 @@ impl Debug for QueryResultRow {
             Self::Mock(row) => write!(f, "{row:?}"),
             #[cfg(feature = "proxy")]
             Self::Proxy(row) => write!(f, "{row:?}"),
+            #[cfg(feature = "tokio-postgres")]
+            Self::TokioPostgres(_) => write!(f, "QueryResultRow::TokioPostgres cannot be inspected"),
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         }
@@ -404,6 +412,20 @@ macro_rules! try_getable_all {
                         debug_print!("{:#?}", e.to_string());
                         err_null_idx_col(idx)
                     }),
+                    #[cfg(feature = "tokio-postgres")]
+                    QueryResultRow::TokioPostgres(row) => {
+                        if let Some(name) = idx.as_str() {
+                            row.try_get::<_, Option<$type>>(name)
+                        } else {
+                            row.try_get::<_, Option<$type>>(*idx.as_usize().unwrap())
+                        }
+                        .map_err(|e| {
+                            TryGetError::DbErr(DbErr::Query(crate::RuntimeErr::Internal(
+                                e.to_string(),
+                            )))
+                        })
+                        .and_then(|opt| opt.ok_or_else(|| err_null_idx_col(idx)))
+                    }
                     #[allow(unreachable_patterns)]
                     _ => unreachable!(),
                 }
@@ -448,6 +470,12 @@ macro_rules! try_getable_unsigned {
                         debug_print!("{:#?}", e.to_string());
                         err_null_idx_col(idx)
                     }),
+                    #[cfg(feature = "tokio-postgres")]
+                    QueryResultRow::TokioPostgres(_) => Err(type_err(format!(
+                        "{} unsupported by tokio-postgres",
+                        stringify!($type)
+                    ))
+                    .into()),
                     #[allow(unreachable_patterns)]
                     _ => unreachable!(),
                 }
@@ -495,6 +523,12 @@ macro_rules! try_getable_mysql {
                         debug_print!("{:#?}", e.to_string());
                         err_null_idx_col(idx)
                     }),
+                    #[cfg(feature = "tokio-postgres")]
+                    QueryResultRow::TokioPostgres(_) => Err(type_err(format!(
+                        "{} unsupported by tokio-postgres",
+                        stringify!($type)
+                    ))
+                    .into()),
                     #[allow(unreachable_patterns)]
                     _ => unreachable!(),
                 }
@@ -543,6 +577,12 @@ macro_rules! try_getable_postgres {
                         debug_print!("{:#?}", e.to_string());
                         err_null_idx_col(idx)
                     }),
+                    #[cfg(feature = "tokio-postgres")]
+                    QueryResultRow::TokioPostgres(_) => Err(type_err(format!(
+                        "{} unsupported by tokio-postgres",
+                        stringify!($type)
+                    ))
+                    .into()),
                     #[allow(unreachable_patterns)]
                     _ => unreachable!(),
                 }
@@ -596,6 +636,21 @@ macro_rules! try_getable_date_time {
                         debug_print!("{:#?}", e.to_string());
                         err_null_idx_col(idx)
                     }),
+                    #[cfg(feature = "tokio-postgres")]
+                    QueryResultRow::TokioPostgres(row) => {
+                        // tokio-postgres natively supports DateTime<FixedOffset> via TIMESTAMPTZ
+                        if let Some(name) = idx.as_str() {
+                            row.try_get::<_, Option<$type>>(name)
+                        } else {
+                            row.try_get::<_, Option<$type>>(*idx.as_usize().unwrap())
+                        }
+                        .map_err(|e| {
+                            TryGetError::DbErr(DbErr::Query(crate::RuntimeErr::Internal(
+                                e.to_string(),
+                            )))
+                        })
+                        .and_then(|opt| opt.ok_or_else(|| err_null_idx_col(idx)))
+                    }
                     #[allow(unreachable_patterns)]
                     _ => unreachable!(),
                 }
@@ -711,6 +766,10 @@ impl TryGetable for Decimal {
                 debug_print!("{:#?}", e.to_string());
                 err_null_idx_col(idx)
             }),
+            #[cfg(feature = "tokio-postgres")]
+            QueryResultRow::TokioPostgres(_) => {
+                Err(type_err("rust_decimal::Decimal unsupported by tokio-postgres").into())
+            }
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         }
@@ -779,6 +838,10 @@ impl TryGetable for BigDecimal {
                 debug_print!("{:#?}", e.to_string());
                 err_null_idx_col(idx)
             }),
+            #[cfg(feature = "tokio-postgres")]
+            QueryResultRow::TokioPostgres(_) => {
+                Err(type_err("bigdecimal::BigDecimal unsupported by tokio-postgres").into())
+            }
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         }
@@ -850,6 +913,20 @@ macro_rules! try_getable_uuid {
                         debug_print!("{:#?}", e.to_string());
                         err_null_idx_col(idx)
                     }),
+                    #[cfg(feature = "tokio-postgres")]
+                    QueryResultRow::TokioPostgres(row) => {
+                        if let Some(name) = idx.as_str() {
+                            row.try_get::<_, Option<uuid::Uuid>>(name)
+                        } else {
+                            row.try_get::<_, Option<uuid::Uuid>>(*idx.as_usize().unwrap())
+                        }
+                        .map_err(|e| {
+                            TryGetError::DbErr(DbErr::Query(crate::RuntimeErr::Internal(
+                                e.to_string(),
+                            )))
+                        })
+                        .and_then(|opt| opt.ok_or_else(|| err_null_idx_col(idx)))
+                    }
                     #[allow(unreachable_patterns)]
                     _ => unreachable!(),
                 };
@@ -934,6 +1011,33 @@ impl TryGetable for u32 {
                 debug_print!("{:#?}", e.to_string());
                 err_null_idx_col(idx)
             }),
+            #[cfg(feature = "tokio-postgres")]
+            QueryResultRow::TokioPostgres(row) => {
+                // PostgreSQL integers are signed; read as i32 and bit-cast to u32.
+                // OID columns (true u32) are also tried via the same path.
+                let get_result = if let Some(name) = idx.as_str() {
+                    row.try_get::<_, Option<i32>>(name)
+                } else {
+                    row.try_get::<_, Option<i32>>(*idx.as_usize().unwrap())
+                };
+                match get_result {
+                    Ok(opt) => opt.ok_or_else(|| err_null_idx_col(idx)).map(|v| v as u32),
+                    Err(_) => {
+                        // Fallback: try OID type (native u32)
+                        if let Some(name) = idx.as_str() {
+                            row.try_get::<_, Option<u32>>(name)
+                        } else {
+                            row.try_get::<_, Option<u32>>(*idx.as_usize().unwrap())
+                        }
+                        .map_err(|e| {
+                            TryGetError::DbErr(DbErr::Query(crate::RuntimeErr::Internal(
+                                e.to_string(),
+                            )))
+                        })
+                        .and_then(|opt| opt.ok_or_else(|| err_null_idx_col(idx)))
+                    }
+                }
+            }
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         }
@@ -983,6 +1087,18 @@ impl TryGetable for String {
                 debug_print!("{:#?}", e.to_string());
                 err_null_idx_col(idx)
             }),
+            #[cfg(feature = "tokio-postgres")]
+            QueryResultRow::TokioPostgres(row) => {
+                if let Some(name) = idx.as_str() {
+                    row.try_get::<_, Option<String>>(name)
+                } else {
+                    row.try_get::<_, Option<String>>(*idx.as_usize().unwrap())
+                }
+                .map_err(|e| {
+                    TryGetError::DbErr(DbErr::Query(crate::RuntimeErr::Internal(e.to_string())))
+                })
+                .and_then(|opt| opt.ok_or_else(|| err_null_idx_col(idx)))
+            }
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         }
@@ -1040,6 +1156,12 @@ mod postgres_array {
                             debug_print!("{:#?}", e.to_string());
                             err_null_idx_col(idx)
                         }),
+                        #[cfg(feature = "tokio-postgres")]
+                        QueryResultRow::TokioPostgres(_) => Err(type_err(format!(
+                            "Vec<{}> unsupported by tokio-postgres",
+                            stringify!($type)
+                        ))
+                        .into()),
                         #[allow(unreachable_patterns)]
                         _ => unreachable!(),
                     }
@@ -1147,6 +1269,12 @@ mod postgres_array {
                                 err_null_idx_col(idx)
                             })
                         }
+                        #[cfg(feature = "tokio-postgres")]
+                        QueryResultRow::TokioPostgres(_) => Err(type_err(format!(
+                            "Vec<{}> unsupported by tokio-postgres",
+                            stringify!($type)
+                        ))
+                        .into()),
                         #[allow(unreachable_patterns)]
                         _ => unreachable!(),
                     };
@@ -1211,6 +1339,10 @@ mod postgres_array {
                     debug_print!("{:#?}", e.to_string());
                     err_null_idx_col(idx)
                 }),
+                #[cfg(feature = "tokio-postgres")]
+                QueryResultRow::TokioPostgres(_) => {
+                    Err(type_err("Vec<u32> unsupported by tokio-postgres").into())
+                }
                 #[allow(unreachable_patterns)]
                 _ => unreachable!(),
             }
@@ -1248,6 +1380,10 @@ impl TryGetable for pgvector::Vector {
                 debug_print!("{:#?}", e.to_string());
                 err_null_idx_col(idx)
             }),
+            #[cfg(feature = "tokio-postgres")]
+            QueryResultRow::TokioPostgres(_) => {
+                Err(type_err("pgvector::Vector unsupported by tokio-postgres").into())
+            }
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         }
@@ -1484,6 +1620,19 @@ where
                 .and_then(|json| {
                     serde_json::from_value(json).map_err(|e| crate::error::json_err(e).into())
                 }),
+            #[cfg(feature = "tokio-postgres")]
+            QueryResultRow::TokioPostgres(row) => {
+                let json: serde_json::Value = if let Some(name) = idx.as_str() {
+                    row.try_get::<_, Option<serde_json::Value>>(name)
+                } else {
+                    row.try_get::<_, Option<serde_json::Value>>(*idx.as_usize().unwrap())
+                }
+                .map_err(|e| {
+                    TryGetError::DbErr(DbErr::Query(crate::RuntimeErr::Internal(e.to_string())))
+                })
+                .and_then(|opt| opt.ok_or_else(|| err_null_idx_col(idx)))?;
+                serde_json::from_value(json).map_err(|e| crate::error::json_err(e).into())
+            }
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         }

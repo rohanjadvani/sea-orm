@@ -13,6 +13,9 @@ use sqlx::pool::PoolConnection;
 #[cfg(feature = "rusqlite")]
 use crate::driver::rusqlite::{RusqliteInnerConnection, RusqliteSharedConnection};
 
+#[cfg(feature = "tokio-postgres")]
+use tokio_postgres;
+
 #[cfg(any(feature = "mock", feature = "proxy"))]
 use std::sync::Arc;
 
@@ -55,6 +58,10 @@ pub enum DatabaseConnectionType {
     /// Proxy database connection
     #[cfg(feature = "proxy")]
     ProxyDatabaseConnection(Arc<crate::ProxyDatabaseConnection>),
+
+    /// tokio-postgres connection backed by a factory closure
+    #[cfg(feature = "tokio-postgres")]
+    TokioPostgresPoolConnection(crate::driver::tokio_postgres::TokioPostgresPoolConnection),
 
     /// The connection has never been established
     Disconnected,
@@ -109,6 +116,8 @@ pub(crate) enum InnerConnection {
     Mock(Arc<crate::MockDatabaseConnection>),
     #[cfg(feature = "proxy")]
     Proxy(Arc<crate::ProxyDatabaseConnection>),
+    #[cfg(feature = "tokio-postgres")]
+    TokioPostgres(tokio_postgres::Client),
 }
 
 impl Debug for DatabaseConnectionType {
@@ -129,6 +138,8 @@ impl Debug for DatabaseConnectionType {
                 Self::MockDatabaseConnection(_) => "MockDatabaseConnection",
                 #[cfg(feature = "proxy")]
                 Self::ProxyDatabaseConnection(_) => "ProxyDatabaseConnection",
+                #[cfg(feature = "tokio-postgres")]
+                Self::TokioPostgresPoolConnection(_) => "TokioPostgresPoolConnection",
                 Self::Disconnected => "Disconnected",
             }
         )
@@ -169,6 +180,10 @@ impl ConnectionTrait for DatabaseConnection {
                     DatabaseConnectionType::MockDatabaseConnection(conn) => conn.execute(stmt),
                     #[cfg(feature = "proxy")]
                     DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
+                        conn.execute(stmt).await
+                    }
+                    #[cfg(feature = "tokio-postgres")]
+                    DatabaseConnectionType::TokioPostgresPoolConnection(conn) => {
                         conn.execute(stmt).await
                     }
                     DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
@@ -215,6 +230,10 @@ impl ConnectionTrait for DatabaseConnection {
                         let stmt = Statement::from_string(db_backend, sql);
                         conn.execute(stmt).await
                     }
+                    #[cfg(feature = "tokio-postgres")]
+                    DatabaseConnectionType::TokioPostgresPoolConnection(conn) => {
+                        conn.execute_unprepared(sql).await
+                    }
                     DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
                 }
             }
@@ -251,6 +270,10 @@ impl ConnectionTrait for DatabaseConnection {
                     DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
                         conn.query_one(stmt).await
                     }
+                    #[cfg(feature = "tokio-postgres")]
+                    DatabaseConnectionType::TokioPostgresPoolConnection(conn) => {
+                        conn.query_one(stmt).await
+                    }
                     DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
                 }
             }
@@ -285,6 +308,10 @@ impl ConnectionTrait for DatabaseConnection {
                     DatabaseConnectionType::MockDatabaseConnection(conn) => conn.query_all(stmt),
                     #[cfg(feature = "proxy")]
                     DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
+                        conn.query_all(stmt).await
+                    }
+                    #[cfg(feature = "tokio-postgres")]
+                    DatabaseConnectionType::TokioPostgresPoolConnection(conn) => {
                         conn.query_all(stmt).await
                     }
                     DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
@@ -337,6 +364,10 @@ impl StreamTrait for DatabaseConnection {
                 DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
                     Ok(crate::QueryStream::from((Arc::clone(conn), stmt, None)))
                 }
+                #[cfg(feature = "tokio-postgres")]
+                DatabaseConnectionType::TokioPostgresPoolConnection(_) => {
+                    Err(conn_err("Streaming not supported for tokio-postgres backend"))
+                }
                 DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
             }
         })
@@ -369,6 +400,10 @@ impl TransactionTrait for DatabaseConnection {
             #[cfg(feature = "proxy")]
             DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
                 DatabaseTransaction::new_proxy(conn.clone(), None).await
+            }
+            #[cfg(feature = "tokio-postgres")]
+            DatabaseConnectionType::TokioPostgresPoolConnection(conn) => {
+                conn.begin(None, None).await
             }
             DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
         }
@@ -404,6 +439,10 @@ impl TransactionTrait for DatabaseConnection {
             #[cfg(feature = "proxy")]
             DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
                 DatabaseTransaction::new_proxy(conn.clone(), None).await
+            }
+            #[cfg(feature = "tokio-postgres")]
+            DatabaseConnectionType::TokioPostgresPoolConnection(conn) => {
+                conn.begin(_isolation_level, _access_mode).await
             }
             DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
         }
@@ -443,6 +482,10 @@ impl TransactionTrait for DatabaseConnection {
             #[cfg(feature = "proxy")]
             DatabaseConnectionType::ProxyDatabaseConnection(conn) => {
                 DatabaseTransaction::new_proxy(conn.clone(), None).await
+            }
+            #[cfg(feature = "tokio-postgres")]
+            DatabaseConnectionType::TokioPostgresPoolConnection(conn) => {
+                conn.begin(_isolation_level, _access_mode).await
             }
             DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
         }
@@ -490,6 +533,10 @@ impl TransactionTrait for DatabaseConnection {
                     .await
                     .map_err(TransactionError::Connection)?;
                 transaction.run(_callback).await
+            }
+            #[cfg(feature = "tokio-postgres")]
+            DatabaseConnectionType::TokioPostgresPoolConnection(conn) => {
+                conn.transaction(_callback, None, None).await
             }
             DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected").into()),
         }
@@ -545,6 +592,11 @@ impl TransactionTrait for DatabaseConnection {
                     .await
                     .map_err(TransactionError::Connection)?;
                 transaction.run(_callback).await
+            }
+            #[cfg(feature = "tokio-postgres")]
+            DatabaseConnectionType::TokioPostgresPoolConnection(conn) => {
+                conn.transaction(_callback, _isolation_level, _access_mode)
+                    .await
             }
             DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected").into()),
         }
@@ -652,6 +704,8 @@ impl DatabaseConnection {
             DatabaseConnectionType::MockDatabaseConnection(conn) => conn.get_database_backend(),
             #[cfg(feature = "proxy")]
             DatabaseConnectionType::ProxyDatabaseConnection(conn) => conn.get_database_backend(),
+            #[cfg(feature = "tokio-postgres")]
+            DatabaseConnectionType::TokioPostgresPoolConnection(_) => DbBackend::Postgres,
             DatabaseConnectionType::Disconnected => panic!("Disconnected"),
         }
     }
@@ -710,6 +764,8 @@ impl DatabaseConnection {
             DatabaseConnectionType::MockDatabaseConnection(conn) => conn.ping(),
             #[cfg(feature = "proxy")]
             DatabaseConnectionType::ProxyDatabaseConnection(conn) => conn.ping().await,
+            #[cfg(feature = "tokio-postgres")]
+            DatabaseConnectionType::TokioPostgresPoolConnection(conn) => conn.ping().await,
             DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
         }
     }
@@ -740,6 +796,10 @@ impl DatabaseConnection {
             DatabaseConnectionType::ProxyDatabaseConnection(_) => {
                 // Nothing to cleanup, we just consume the `DatabaseConnection`
                 Ok(())
+            }
+            #[cfg(feature = "tokio-postgres")]
+            DatabaseConnectionType::TokioPostgresPoolConnection(conn) => {
+                conn.close_by_ref().await
             }
             DatabaseConnectionType::Disconnected => Err(conn_err("Disconnected")),
         }
